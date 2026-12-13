@@ -1,0 +1,10 @@
+{
+  "name": "imagegen",
+  "version": "1.0.0",
+  "description": "Generate and edit images from Claude Code with the ChatGPT plan you already pay for, through the Codex CLI. No API key.",
+  "author": { "name": "cjdum", "url": "https://github.com/cjdum" },
+  "homepage": "https://github.com/cjdum/codex-imagegen",
+  "repository": "https://github.com/cjdum/codex-imagegen",
+  "license": "MIT",
+  "keywords": ["image-generation", "codex", "chatgpt", "claude-code", "cli"]
+}

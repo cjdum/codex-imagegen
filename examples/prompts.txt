@@ -1,0 +1,6 @@
+# One prompt per line. Blank lines and lines starting with # are skipped.
+# imagegen --batch examples/prompts.txt -d icons/
+A flat vector icon of a sword, bold outline, game UI style, transparent-looking plain white background, no text
+A flat vector icon of a shield, bold outline, game UI style, plain white background, no text
+A flat vector icon of a health potion, bold outline, game UI style, plain white background, no text
+A flat vector icon of a gold coin, bold outline, game UI style, plain white background, no text

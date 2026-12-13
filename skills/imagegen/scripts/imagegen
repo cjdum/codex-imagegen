@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# imagegen: generate images from the command line with the Codex CLI, on your ChatGPT plan. No API key.
+#
+#   imagegen "a red fox in the snow, watercolour" -o fox.png
+#   imagegen "same fox, but at night" -i fox.png -o fox_night.png        # edit / restyle a reference image
+#   imagegen "a tileable cobblestone texture" --size square -o stone.png
+#   imagegen --batch prompts.txt -d out/                                 # one prompt per line
+#
+# Options
+#   -o, --out FILE      where to save the PNG (default: ./imagegen-<time>.png)
+#   -i, --image FILE    a reference image (repeat for several)
+#   -s, --size SIZE     square | landscape | portrait (asks for 1024x1024, 1536x1024 or 1024x1536)
+#   -b, --batch FILE    a text file with one prompt per line; blank lines and lines starting with # are skipped
+#   -d, --dir DIR       output folder for --batch (default: ./imagegen-out); files are 001.png, 002.png...
+#   -m, --model NAME    the Codex model to drive the image tool (default: your Codex config's)
+#   -q, --quiet         print only the saved path(s)
+#
+# Calls run one at a time, machine-wide: parallel calls from several terminals or agents queue on a lock instead of
+# racing each other. Each image takes about a minute and uses part of your ChatGPT plan's usage.
+set -u
+
+die() { echo "imagegen: $*" >&2; exit 2; }
+say() { [ "$quiet" = 1 ] || echo "imagegen: $*" >&2; }
+
+out=""; prompt=""; size=""; batch=""; dir="imagegen-out"; model="${IMAGEGEN_MODEL:-}"; quiet=0; refs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--out) out="${2:-}"; shift 2 ;;
+    -i|--image) [ -f "${2:-}" ] || die "no such image: ${2:-}"; refs+=("$2"); shift 2 ;;
+    -s|--size) size="${2:-}"; shift 2 ;;
+    -b|--batch) batch="${2:-}"; shift 2 ;;
+    -d|--dir) dir="${2:-}"; shift 2 ;;
+    -m|--model) model="${2:-}"; shift 2 ;;
+    -q|--quiet) quiet=1; shift ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option $1 (see --help)" ;;
+    *) [ -z "$prompt" ] && prompt="$1" || prompt="$prompt $1"; shift ;;
+  esac
+done
+command -v codex >/dev/null || die "the Codex CLI isn't installed: npm i -g @openai/codex (or brew install codex), then codex login"
+case "$size" in
+  "") size_text="" ;;
+  square) size_text=" Make it square, 1024x1024." ;;
+  landscape|wide) size_text=" Make it landscape, 1536x1024." ;;
+  portrait|tall) size_text=" Make it portrait, 1024x1536." ;;
+  *) die "--size must be square, landscape or portrait" ;;
+esac
+
+abspath() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
+mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+
+# One image at a time across the whole machine: Codex saves every image into one folder, and two runs at once would
+# pick up each other's files.
+LOCK="${TMPDIR:-/tmp}/imagegen.lock"
+lock() {
+  local waited=0
+  until mkdir "$LOCK" 2>/dev/null; do
+    if [ -d "$LOCK" ] && [ $(( $(date +%s) - $(mtime "$LOCK") )) -gt 900 ]; then rmdir "$LOCK" 2>/dev/null; continue; fi
+    [ $waited -gt 1800 ] && die "another image has held the lock for 30 minutes; giving up"
+    [ $waited -eq 0 ] && say "waiting for another image to finish..."
+    sleep 3; waited=$((waited + 3))
+  done
+  trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+  trap 'rmdir "$LOCK" 2>/dev/null; exit 130' INT TERM HUP
+}
+unlock() { rmdir "$LOCK" 2>/dev/null; trap - EXIT INT TERM HUP; }
+
+# gen <prompt> <out file>: makes one image, prints its path
+gen() {
+  local p="$1" dest="$2" log marker found
+  mkdir -p "$(dirname "$dest")" || return 1
+  dest="$(abspath "$dest")"
+  lock
+  marker="$(mktemp "${TMPDIR:-/tmp}/imagegen.XXXXXX")"; log="$marker.log"
+  sleep 1   # so the new image is strictly newer than the marker
+  local msg="Use your image generation tool to create exactly one image. Do not write any code or files, and do nothing else.${size_text} Image prompt: $p"
+  local args=(exec --skip-git-repo-check -s read-only -c 'approval_policy="never"')
+  [ -n "$model" ] && args+=(-m "$model")
+  args+=("$msg")
+  for r in ${refs[@]+"${refs[@]}"}; do args+=(-i "$r"); done
+  say "painting: ${p:0:70}$([ ${#p} -gt 70 ] && echo ...)"
+  codex "${args[@]}" </dev/null >"$log" 2>&1
+  found="$(find "$HOME/.codex/generated_images" -type f \( -name '*.png' -o -name '*.webp' -o -name '*.jpg' \) -newer "$marker" 2>/dev/null | while read -r f; do echo "$(mtime "$f") $f"; done | sort -n | tail -1 | cut -d' ' -f2-)"
+  if [ -n "$found" ]; then
+    cp "$found" "$dest"; rm -f "$marker" "$log"; unlock
+    echo "$dest"; return 0
+  fi
+  echo "imagegen: no image came back. The end of Codex's output:" >&2
+  grep -v -E 'rmcp|oauth' "$log" | tail -n 8 >&2
+  if grep -q "not supported when using Codex with a ChatGPT account" "$log"; then
+    echo "imagegen: update the Codex CLI (brew upgrade codex, or npm i -g @openai/codex), or pick a model with -m." >&2
+  fi
+  rm -f "$marker" "$log"; unlock; return 1
+}
+
+if [ -n "$batch" ]; then
+  [ -f "$batch" ] || die "no such prompt file: $batch"
+  [ -n "$prompt" ] && die "give either a prompt or --batch, not both"
+  n=0; fails=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ""|\#*) continue ;; esac
+    n=$((n + 1)); f="$dir/$(printf '%03d' $n).png"
+    if [ -s "$f" ]; then say "$f already exists, skipping"; continue; fi
+    gen "$line" "$f" || fails=$((fails + 1))
+  done < "$batch"
+  [ $fails -eq 0 ] || { echo "imagegen: $fails of $n failed; run the same command again to retry only those" >&2; exit 1; }
+  exit 0
+fi
+
+[ -n "$prompt" ] || die "give a prompt: imagegen \"a lighthouse at dusk\" -o lighthouse.png (see --help)"
+[ -n "$out" ] || out="imagegen-$(date +%Y%m%d-%H%M%S).png"
+gen "$prompt" "$out"
